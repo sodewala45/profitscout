@@ -42,8 +42,19 @@ def seed(n=15):
     return rows
 
 
+def _name(p):
+    """Seed name for a row: blurred Free rows carry "Locked product", so map our own UUID back (P<i>)."""
+    return f"P{uuid.UUID(p['id']).int - 1}" if p.get("name_locked") else p["product_name"]
+
+
 def names(r):
-    return [p["product_name"] for p in r.json()["products"]]
+    return [_name(p) for p in r.json()["products"]]
+
+
+@pytest.fixture
+def top3(monkeypatch):
+    """The old top-3 teaser (FREE_GMV_VISIBLE=3 on Render); the default since 2026-12-05 is 0."""
+    monkeypatch.setattr(tc.cv2, "FREE_GMV_VISIBLE", 3)
 
 
 def pro():
@@ -139,24 +150,40 @@ def test_free_growth_and_launch_sort_within_top10(monkeypatch):
     g = names(client.get("/products?sort=growth", headers=H()))
     assert g == ["P9", "P8", "P7", "P6", "P4", "P3", "P1", "P0", "P2", "P5"]
     r = client.get("/products?launched_within=45", headers=H()).json()
-    assert [p["product_name"] for p in r["products"]] == ["P0", "P2", "P3"]
+    assert [_name(p) for p in r["products"]] == ["P0", "P2", "P3"]
     assert r["total_available"] == 3 and r["count"] == 3
 
 
-def test_free_blur_is_unaffected_by_sort(monkeypatch):
+def test_free_blur_is_unaffected_by_sort(monkeypatch, top3):
     tc.on(monkeypatch)
     seed()
     def unblurred(qs):
-        return {p["product_name"] for p in client.get(f"/products?{qs}", headers=H()).json()["products"]
+        return {_name(p) for p in client.get(f"/products?{qs}", headers=H()).json()["products"]
                 if not p.get("gmv_locked")}
     assert unblurred("") == {"P0", "P1", "P2"}
     for qs in ("sort=growth", "sort=growth&dir=asc", "sort=launch_date&dir=asc",
                "sort=virality_score&dir=asc", "sort=gmv_7d&dir=asc"):
         assert unblurred(qs) == {"P0", "P1", "P2"}, qs
     rows = client.get("/products?sort=virality_score&dir=asc", headers=H()).json()["products"]
-    assert rows[0]["product_name"] == "P9" and rows[0]["gmv_locked"] is True and rows[0]["gmv_7d"] is None
+    assert _name(rows[0]) == "P9" and rows[0]["gmv_locked"] is True and rows[0]["gmv_7d"] is None
     # the filter can drop unblurred rows but never unblur others
     assert unblurred("launched_within=45") == {"P0", "P2"}
+
+
+
+def test_free_default_blurs_every_row_and_hides_identity(monkeypatch):
+    """2026-12-05 owner: "blur all". No name, photo, exact price, TikTok id/link or shop on any Free row."""
+    tc.on(monkeypatch)
+    seed()
+    rows = client.get("/products", headers=H()).json()["products"]
+    assert len(rows) == 10 and all(p["gmv_locked"] and p["name_locked"] for p in rows)
+    for p in rows:
+        assert p["product_name"] == "Locked product" and p["price_band"] == "$10-25"
+        for k in ("tiktok_price", "tiktok_product_id", "tiktok_product_url", "thumbnail_url",
+                  "image_storage_url", "shop_name", "gmv_7d", "virality_score"):
+            assert p.get(k) is None, k
+    d = client.get(f"/products/{rows[0]['id']}", headers=H()).json()["product"]
+    assert d["name_locked"] and d["product_name"] == "Locked product" and d.get("tiktok_product_url") is None
 
 
 # ---------------------------------------------------------------- autopilot IndexNow key
@@ -181,3 +208,22 @@ def test_autopilot_indexnow_key_has_no_default_and_ping_is_a_noop(monkeypatch, c
     ap.ping_indexnow("https://blog.example.com/x")
     assert sent and sent[0]["key"] == "test-key-not-real"
     sys.modules.pop("autopilot", None)
+
+
+def test_free_suppliers_need_unlock_when_blur_on(monkeypatch):
+    """Supplier results name the product: with the blur on, Free needs the $1 unlock even for the top 10."""
+    tc.on(monkeypatch)
+    rows = seed()
+    DB.add_user("f", "free@example.com")
+    r = client.get(f"/products/{rows[0]['id']}/suppliers/alibaba", headers=H("f"))
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "upgrade_required"
+
+
+def test_free_shops_hide_identity_when_blur_on(monkeypatch):
+    tc.on(monkeypatch)
+    DB.tables["shops"] = [{"id": "s1", "shop_name": "GlowLab Beauty", "gmv_total": 50000.0,
+                           "shop_url": "https://x", "avatar_url": "https://y", "gmv_growth_pct": 5.0}]
+    main._free_cache.clear()
+    s = client.get("/shops", headers=H()).json()["shops"][0]
+    assert s["shop_name"] == "Gl••••••••••ty" and s["shop_url"] is None and s["avatar_url"] is None
+    assert s["gmv_total"] is None and s["shop_locked"] is True and s["gmv_growth_pct"] == 5.0

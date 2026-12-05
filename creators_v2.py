@@ -123,19 +123,47 @@ def gmv_bucket(v) -> Optional[str]:
 
 
 # ---------------------------------------------------------------- products: GMV blur
-FREE_GMV_VISIBLE = 3
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+# 2026-12-05 (owner): "blur all". With the blur on, no Free row shows its revenue by default (was 3).
+# FREE_GMV_VISIBLE=3 on Render brings the old top-3 teaser back.
+FREE_GMV_VISIBLE = _env_int("FREE_GMV_VISIBLE", 0)
 
 # Allow-list (2026-12-03): a blurred row keeps ONLY these columns; every other key is sent as null.
 # A deny-list failed open whenever the importer added a column, and the inputs of the momentum score
 # (creator_count, creator_conversion_pct, rating, ...) plus the exact score let anyone solve for
 # revenue within ~7%. Add a column here only if it cannot reveal revenue, units or the score.
+# 2026-12-05: identity columns removed too (name, photo, exact price, TikTok ids and link, shop): with the
+# title alone anyone found the product on TikTok in seconds. "id" is our own UUID (needed for the unlock).
 PRODUCT_FREE_COLUMNS = frozenset({
-    "id", "tiktok_product_id", "product_name", "category", "tiktok_price", "price_min", "price_max",
-    "thumbnail_url", "image_storage_url", "tiktok_product_url", "shop_name", "trend_phase",
+    "id", "category", "trend_phase",
     "gmv_growth_pct", "growth_source", "launch_date", "data_start_date", "data_end_date", "window_days",
-    "gmv_7d_estimated", "commission_rate", "is_active", "first_seen_at", "created_at", "scraped_at",
+    "gmv_7d_estimated", "is_active", "first_seen_at", "created_at", "scraped_at",
     "virality_band",
 })
+
+LOCKED_PRODUCT_NAME = "Locked product"
+
+_PRICE_BANDS = [(100, "$100+"), (50, "$50-100"), (25, "$25-50"), (10, "$10-25"), (0, "Under $10")]
+
+
+def price_band(v) -> Optional[str]:
+    """Coarse price range for a locked row: the exact price plus the category narrows the search too much."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if x <= 0:
+        return None
+    for floor, label in _PRICE_BANDS:
+        if x >= floor:
+            return label
+    return None
 
 # Score bands: the same cut points as /products/tier (hot 80+, rising 65-79, watch 50-64, pass <50).
 _BANDS = [(80, "80+"), (65, "65-79"), (50, "50-64")]
@@ -162,7 +190,24 @@ def blur_product(p: dict) -> dict:
     out["virality_band"] = band
     out["gmv_locked"] = True
     out["gmv_bucket"] = gmv_bucket(rev)
+    out["name_locked"] = True
+    out["product_name"] = LOCKED_PRODUCT_NAME
+    out["price_band"] = price_band(p.get("tiktok_price") if p.get("tiktok_price") is not None else p.get("price_min"))
     return out
+
+
+def lock_shop_name(name: Optional[str]) -> Optional[str]:
+    """Free view of a shop name: "GlowLab Beauty" -> "Gl•••••••••ty" (same mask as creator handles)."""
+    return mask_handle(name)
+
+
+def lock_top_product(p: dict) -> dict:
+    """A product listed inside a Free shop card: keep only our id and the growth signal."""
+    return {"id": p.get("id"), "product_name": LOCKED_PRODUCT_NAME, "name_locked": True, "gmv_locked": True,
+            "revenue_window": None, "shop_name": None, "thumbnail_url": None, "image_storage_url": None,
+            "gmv_growth_pct": p.get("gmv_growth_pct"), "window_days": p.get("window_days"),
+            "data_end_date": p.get("data_end_date"), "virality_score": None,
+            "virality_band": virality_band(p.get("virality_score")), "gmv_bucket": gmv_bucket(p.get("revenue_window"))}
 
 
 def blur_list(rows: list, visible: int = FREE_GMV_VISIBLE, unlocked_ids: set | None = None) -> list:

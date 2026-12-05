@@ -175,6 +175,7 @@ def test_flags_off_nothing_changes():
 # ------------------------------------------------------------------ GMV blur
 def test_free_sees_gmv_on_top3_only_and_values_are_not_sent(monkeypatch):
     on(monkeypatch)
+    monkeypatch.setattr(cv2, "FREE_GMV_VISIBLE", 3)      # the old teaser, now opt-in (default 0)
     rows = seed()
     DB.add_user("f", "free@example.com")
     r = client.get("/products", headers=H("f")).json()
@@ -187,7 +188,7 @@ def test_free_sees_gmv_on_top3_only_and_values_are_not_sent(monkeypatch):
         assert p["gmv_locked"] is True and p["gmv_bucket"] == "$5K+"
         for k in ("gmv_7d", "revenue_window", "revenue_per_day", "units_sold_7d", "video_revenue"):
             assert p[k] is None, k
-        assert p["gmv_growth_pct"] == 12.5 and p["product_name"]       # signal + basics stay
+        assert p["gmv_growth_pct"] == 12.5 and p["product_name"] == "Locked product"   # signal stays, identity goes
     raw = json.dumps(ps[3:])
     assert "69996" not in raw and "9996" not in raw
     # the shared cache was not modified

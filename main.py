@@ -569,6 +569,18 @@ def lock_shop_revenue(row: dict) -> dict:
     return out
 
 
+_SHOP_ID_KEY = re.compile(r"(url|link|avatar|logo|image|thumbnail|handle|seller_id|shop_id)", re.I)
+
+
+def lock_shop_identity(row: dict) -> dict:
+    """Free /shops with the blur on: masked name, no links, ids or pictures (a shop name finds the shop and
+    its products on TikTok). Our own row id stays."""
+    out = {k: (None if _SHOP_ID_KEY.search(k) else v) for k, v in row.items()}
+    out["shop_name"] = cv2.lock_shop_name(row.get("shop_name"))
+    out["shop_locked"] = True
+    return out
+
+
 def free_top_shops() -> tuple[list, Optional[int]]:
     rows = _cached_top("shops", lambda: (
         supabase.table("shops").select("*")
@@ -1210,6 +1222,12 @@ def _supplier_search(product_id: str, platform: str, request: Request, photo: bo
     if not is_paid(get_user_plan(request)) and pid not in free_top_product_ids():
         if not _safe_is_unlocked(user_email, product_id, platform):
             raise HTTPException(status_code=403, detail={"code": "upgrade_required", "message": UPGRADE_MESSAGE})
+    # Blur on (2026-12-05 "blur all"): supplier results name the product, so Free needs the $1 unlock (or an
+    # earlier credit unlock) for every product, top 10 included. The unlock opens /unlocked-suppliers.
+    if (not is_paid(get_user_plan(request)) and cv2.free_blur_enabled()
+            and not _safe_is_unlocked(user_email, product_id, platform)
+            and not user_unlocks(user).get(pid)):
+        raise HTTPException(status_code=403, detail={"code": "upgrade_required", "message": UPGRADE_MESSAGE})
 
     def charge(mode: str) -> bool:
         # Unconfirmed email = 0 usable credits (stops throwaway-account credit farming, audit H3).
@@ -2117,6 +2135,8 @@ def get_shops(
         if not is_paid(plan):
             rows, _ = free_top_shops()
             rows = [lock_shop_revenue(r) for r in rows]
+            if cv2.free_blur_enabled():
+                rows = [lock_shop_identity(r) for r in rows]
             return {"shops": rows, "total": len(rows), "limit": FREE_PRODUCT_LIMIT, "offset": 0, "plan": plan}
 
         # Valid sort columns
@@ -2233,10 +2253,11 @@ def get_catalogue_shops(
                          revenue_window=None, revenue_share_pct=None, revenue_locked=True,
                          revenue_bucket=cv2.gmv_bucket(s.get("revenue_window")))
                     for s in shops[:FREE_PRODUCT_LIMIT]]
-            if cv2.free_blur_enabled():   # same top-3 GMV rule as the product list
+            if cv2.free_blur_enabled():   # same rule as the product list: identity and revenue locked
                 top3 = {str(p.get("id")) for p in free_top_products()[:cv2.FREE_GMV_VISIBLE]}
-                page = [dict(s, top_products=[p if str(p["id"]) in top3 else dict(p, revenue_window=None, gmv_locked=True)
-                                              for p in s["top_products"]]) for s in page]
+                page = [dict(s, shop_name=cv2.lock_shop_name(s.get("shop_name")), shop_locked=True,
+                             top_products=[p if str(p["id"]) in top3 else cv2.lock_top_product(p)
+                                           for p in s["top_products"]]) for s in page]
             return {"shops": page, "total": len(page), "limit": FREE_PRODUCT_LIMIT, "offset": 0, "plan": plan,
                     "catalogue_revenue": data["catalogue_revenue"], "source": "catalogue"}
         return {"shops": shops[offset:offset + limit], "total": len(shops), "limit": limit, "offset": offset,

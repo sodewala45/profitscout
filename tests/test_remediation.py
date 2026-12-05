@@ -52,12 +52,14 @@ def test_blur_is_an_allow_list_and_bands_the_score():
     for k in ("creator_count", "creator_conversion_pct", "rating", "review_count", "brand_new_metric",
               "mall_take", "revenue_window"):
         assert b[k] is None, k                                 # unknown / score-input columns fail closed
-    assert b["product_name"] == "Mug" and b["tiktok_price"] == 9.99 and b["gmv_growth_pct"] == 9.0
-    assert set(b) - set(row) == {"virality_band", "gmv_locked", "gmv_bucket"}
+    assert b["product_name"] == "Locked product" and b["tiktok_price"] is None and b["gmv_growth_pct"] == 9.0
+    assert b["price_band"] == "Under $10" and b["name_locked"] is True
+    assert set(b) - set(row) == {"virality_band", "gmv_locked", "gmv_bucket", "name_locked", "price_band"}
 
 
 def test_products_rows_carry_band_and_blurred_rows_have_no_score(monkeypatch):
     tc.on(monkeypatch)
+    monkeypatch.setattr(tc.cv2, "FREE_GMV_VISIBLE", 3)
     tc.seed()
     r = client.get("/products", headers=H()).json()
     ps = r["products"]
