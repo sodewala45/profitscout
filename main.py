@@ -544,6 +544,11 @@ def free_top_product_ids() -> set:
     return {str(p.get("id")) for p in free_top_products()}
 
 
+def free_name_visible_ids() -> set:
+    """The first FREE_NAME_VISIBLE products of the Free top list (score order): name and photo shown."""
+    return {str(p.get("id")) for p in free_top_products()[:cv2.FREE_NAME_VISIBLE]}
+
+
 FREE_CREATOR_TEASER_ROWS = 2
 
 
@@ -747,7 +752,8 @@ def get_product(product_id: str, request: Request, api_key: str = Security(verif
         if not is_paid(plan) and cv2.free_blur_enabled() and not unlocked_here:
             top_ids = [str(p.get("id")) for p in free_top_products()][:cv2.FREE_GMV_VISIBLE]
             if pid not in top_ids and not user_unlocks(credits_v2.user_from_request(request)).get(pid):
-                product = cv2.blur_product(product)
+                product = (cv2.teaser_product(product) if pid in free_name_visible_ids()
+                           else cv2.blur_product(product))
         return {
             "success": True,
             "product": product
@@ -3020,7 +3026,7 @@ def free_list_view(rows: list, request: Request) -> tuple[list, dict]:
     user = credits_v2.user_from_request(request)
     unlocks = user_unlocks(user)
     unlocked_ids = {pid for pid, kinds in unlocks.items() if pid and kinds}
-    out = cv2.blur_list(rows, cv2.FREE_GMV_VISIBLE, unlocked_ids)
+    out = cv2.blur_list(rows, cv2.FREE_GMV_VISIBLE, unlocked_ids, free_name_visible_ids())
     return out, {"gmv_visible": cv2.FREE_GMV_VISIBLE, "total_available": _free_total_available(),
                  "free_blur": True}
 

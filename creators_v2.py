@@ -149,6 +149,36 @@ PRODUCT_FREE_COLUMNS = frozenset({
 
 LOCKED_PRODUCT_NAME = "Locked product"
 
+# 2026-12-10 (owner): "unblur some things ... show title and images of products first 5". The first
+# FREE_NAME_VISIBLE products of the Free top list (score order, a fixed set: re-sorting can't reveal more)
+# show their name and photo. Revenue, exact price, the TikTok link, the shop and suppliers stay locked.
+FREE_NAME_VISIBLE = _env_int("FREE_NAME_VISIBLE", 5)
+
+_COUNT_BUCKETS = [(10_000_000, "10M+"), (1_000_000, "1M+"), (100_000, "100K+"), (10_000, "10K+"),
+                  (1_000, "1K+"), (100, "100+"), (10, "10+"), (1, "Under 10")]
+
+
+def count_bucket(v) -> Optional[str]:
+    """Coarse range for a count on a locked row (units, video views, creators): shows the signal, not the
+    number, so price x units can't be solved back to revenue."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x) or x <= 0:
+        return None
+    for floor, label in _COUNT_BUCKETS:
+        if x >= floor:
+            return label
+    return None
+
+
+def _units_value(p: dict):
+    for k in ("units_window", "units_sold_7d"):
+        if p.get(k) not in (None, ""):
+            return p.get(k)
+    return None
+
 _PRICE_BANDS = [(100, "$100+"), (50, "$50-100"), (25, "$25-50"), (10, "$10-25"), (0, "Under $10")]
 
 
@@ -193,6 +223,21 @@ def blur_product(p: dict) -> dict:
     out["name_locked"] = True
     out["product_name"] = LOCKED_PRODUCT_NAME
     out["price_band"] = price_band(p.get("tiktok_price") if p.get("tiktok_price") is not None else p.get("price_min"))
+    out["units_bucket"] = count_bucket(_units_value(p))
+    out["video_views_bucket"] = count_bucket(p.get("video_views"))
+    out["creators_bucket"] = count_bucket(p.get("creator_count"))
+    return out
+
+
+def teaser_product(p: dict) -> dict:
+    """A locked row that still shows its name and photo (owner, 2026-12-10). Everything else as blur_product:
+    no revenue, exact price, TikTok link, shop or suppliers."""
+    out = blur_product(p)
+    out["product_name"] = p.get("product_name") or LOCKED_PRODUCT_NAME
+    out["thumbnail_url"] = p.get("thumbnail_url")
+    out["image_storage_url"] = p.get("image_storage_url")
+    out["name_locked"] = False
+    out["teaser"] = True
     return out
 
 
@@ -210,14 +255,19 @@ def lock_top_product(p: dict) -> dict:
             "virality_band": virality_band(p.get("virality_score")), "gmv_bucket": gmv_bucket(p.get("revenue_window"))}
 
 
-def blur_list(rows: list, visible: int = FREE_GMV_VISIBLE, unlocked_ids: set | None = None) -> list:
+def blur_list(rows: list, visible: int = FREE_GMV_VISIBLE, unlocked_ids: set | None = None,
+              name_ids: set | None = None) -> list:
     """Free list: GMV on the first `visible` rows (server order), blurred after that, except products
-    this user unlocked. Returns copies; the shared cache is never modified."""
+    this user unlocked. Rows in name_ids keep their name and photo (teaser_product).
+    Returns copies; the shared cache is never modified."""
     unlocked_ids = unlocked_ids or set()
+    name_ids = name_ids or set()
     out = []
     for i, r in enumerate(rows):
         if i < visible or str(r.get("id")) in unlocked_ids:
             out.append(dict(r, gmv_locked=False, virality_band=r.get("virality_band") or virality_band(r.get("virality_score"))))
+        elif str(r.get("id")) in name_ids:
+            out.append(teaser_product(r))
         else:
             out.append(blur_product(r))
     return out
