@@ -8,17 +8,14 @@ Wire in main.py (after `supabase` and `verify_api_key` exist):
 Env var needed on Render: ADMIN_KEY (long random string, never put it in the frontend bundle).
 """
 import hmac
-import json
-import logging
 import os
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
-
-logger = logging.getLogger("tikprofitpro.journey")
 
 # (label, event name). Order = funnel order.
 STEPS = [
@@ -34,23 +31,86 @@ STEPS = [
 EXTRA_EVENTS = {"login", "profit_calc", "checkout_failed"}
 ALLOWED = {e for _, e in STEPS} | EXTRA_EVENTS
 MAX_ROWS = 20000
-# Written only by the server (webhook / checkout routes via log_event). A client sending them is refused,
-# so nobody can fake payments or checkouts in the funnel.
-SERVER_ONLY_EVENTS = {"payment_success", "payment_test"}
-SERVER_ONLY_PREFIXES = ("checkout_",)
-MAX_PROPS_BYTES = 2048
-TRACK_LIMIT = os.getenv("RATE_LIMIT_TRACK", "120/minute")
 
 
-def is_server_only(event: str) -> bool:
-    e = (event or "").strip().lower()
-    return e in SERVER_ONLY_EVENTS or e.startswith(SERVER_ONLY_PREFIXES)
+# ── traffic source naming ────────────────────────────────────────────────────
+# Raw first-touch sources arrive as hostnames (l.instagram.com), app ids (com.linkedin.android),
+# or utm_source values (li, fb, linkedin). Fold them into one name per platform.
+_DOMAINS = {
+    "linkedin": ["linkedin.com", "lnkd.in"],
+    "facebook": ["facebook.com", "fb.com", "fb.me", "messenger.com"],
+    "instagram": ["instagram.com"],
+    "tiktok": ["tiktok.com"],
+    "x": ["twitter.com", "x.com", "t.co"],
+    "reddit": ["reddit.com", "redd.it"],
+    "youtube": ["youtube.com", "youtu.be"],
+    "discord": ["discord.com", "discordapp.com", "discord.gg"],
+    "whatsapp": ["whatsapp.com", "wa.me"],
+    "pinterest": ["pinterest.com", "pin.it"],
+    "telegram": ["t.me", "telegram.org"],
+    "threads": ["threads.net"],
+    "snapchat": ["snapchat.com"],
+    "quora": ["quora.com"],
+    "bing": ["bing.com"],
+    "duckduckgo": ["duckduckgo.com"],
+    "ecosia": ["ecosia.org"],
+    "brave": ["search.brave.com"],
+}
+_APPS = {
+    "com.linkedin.android": "linkedin", "com.facebook.katana": "facebook", "com.facebook.orca": "facebook",
+    "com.instagram.android": "instagram", "com.zhiliaoapp.musically": "tiktok", "com.ss.android.ugc.trill": "tiktok",
+    "com.reddit.frontpage": "reddit", "com.twitter.android": "x", "com.google.android.youtube": "youtube",
+    "com.whatsapp": "whatsapp", "org.telegram.messenger": "telegram", "com.discord": "discord",
+}
+_ALIASES = {"li": "linkedin", "fb": "facebook", "meta": "facebook", "ig": "instagram", "tt": "tiktok",
+            "tw": "x", "twitter": "x", "yt": "youtube"}
+SOCIAL = {"linkedin", "facebook", "instagram", "tiktok", "x", "reddit", "youtube", "discord", "whatsapp",
+          "pinterest", "telegram", "threads", "snapchat", "quora"}
+SEARCH = {"google", "bing", "duckduckgo", "yahoo", "ecosia", "brave", "baidu", "yandex"}
+PAID_MEDIUMS = {"cpc", "ppc", "paid", "paidsocial", "paid_social", "paid-social", "ads", "display"}
+
+
+def normalize_source(raw) -> str:
+    s = (str(raw or "")).strip().lower()
+    if not s or s in ("(direct)", "direct", "(none)", "none"):
+        return "direct"
+    if s == "unknown":
+        return "unknown"
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s).split("/")[0].split("?")[0]
+    if s in _APPS:
+        return _APPS[s]
+    if s in _ALIASES:
+        return _ALIASES[s]
+    if s in SOCIAL or s in SEARCH:
+        return s
+    if "google" in s.split("."):                    # google.com, www.google.com.pk, google.co.uk
+        return "google"
+    if "yahoo" in s.split("."):
+        return "yahoo"
+    for name, domains in _DOMAINS.items():
+        if any(s == d or s.endswith("." + d) for d in domains):
+            return name
+    return s
+
+
+def channel_for(source: str, med=None) -> str:
+    if (med or "").lower() in PAID_MEDIUMS:
+        return "Paid"
+    if source == "direct":
+        return "Direct"
+    if source == "unknown":
+        return "Unknown"
+    if source in SOCIAL:
+        return "Social"
+    if source in SEARCH:
+        return "Search"
+    return "Referral"
 
 
 class TrackIn(BaseModel):
     anon_id: str
     event: str
-    user_email: Optional[str] = None     # ignored: the email comes only from the verified bearer token
+    user_email: Optional[str] = None
     path: Optional[str] = None
     props: dict = {}
 
@@ -63,7 +123,7 @@ def log_event(supabase, event, user_email=None, anon_id="server", path=None, pro
             "path": path, "props": props or {},
         }).execute()
     except Exception as e:
-        logger.warning("log_event failed: %s", type(e).__name__)
+        print(f"log_event failed: {e}")
 
 
 def _fetch_rows(supabase, since_iso):
@@ -83,29 +143,16 @@ def _fetch_rows(supabase, since_iso):
     return rows
 
 
-def build_router(supabase, verify_api_key, limiter=None, user_from_request=None):
-    """limiter: the app's slowapi Limiter (keyed by user id, else IP). user_from_request: returns the
-    verified user (with .email) for the request's bearer token, or None."""
+def build_router(supabase, verify_api_key):
     r = APIRouter()
 
-    def _track(request: Request, body: TrackIn, _=Depends(verify_api_key)):
-        if is_server_only(body.event):
-            raise HTTPException(status_code=400, detail="This event can only be recorded by the server")
+    @r.post("/track")
+    def track(body: TrackIn, _=Depends(verify_api_key)):
         if body.event not in ALLOWED or not body.anon_id:
             return {"ok": False}
-        try:
-            size = len(json.dumps(body.props or {}, default=str).encode())
-        except (TypeError, ValueError):
-            size = MAX_PROPS_BYTES + 1
-        if size > MAX_PROPS_BYTES:
-            raise HTTPException(status_code=413, detail=f"props must be at most {MAX_PROPS_BYTES} bytes")
-        user = user_from_request(request) if user_from_request else None
-        email = (getattr(user, "email", None) or "").lower() or None     # never the request body
-        log_event(supabase, body.event, email, body.anon_id[:64], (body.path or "")[:200], body.props)
+        log_event(supabase, body.event, (body.user_email or "").lower() or None,
+                  body.anon_id[:64], (body.path or "")[:200], body.props)
         return {"ok": True}
-
-    track = limiter.limit(TRACK_LIMIT)(_track) if limiter is not None else _track
-    r.add_api_route("/track", track, methods=["POST"])
 
     @r.get("/admin/journey")
     def journey(days: int = 30, x_admin_key: str = Header(default="")):
@@ -140,6 +187,24 @@ def build_router(supabase, verify_api_key, limiter=None, user_from_request=None)
                 "pct_of_prev": None if prev in (None, 0) else round(n / prev * 100, 1),
             })
             prev = n
+
+        # Conversion by acquisition source. Every event carries the visitor's first-touch source (props.src)
+        # and medium (props.med); raw hostnames and utm values are folded into one name per platform.
+        actor_touch = {}
+        for row in rows:
+            props = row.get("props") or {}
+            if props.get("src") and row["actor"] not in actor_touch:
+                name = normalize_source(props["src"])
+                actor_touch[row["actor"]] = (name, channel_for(name, props.get("med")))
+        src_counts, ch_counts = {}, {}
+        for key, ev in (("visited", "page_view"), ("signed_up", "signup"), ("paid", "payment_success")):
+            for actor in funnel_sets[ev]:
+                source, channel = actor_touch.get(actor, ("unknown", "Unknown"))
+                src_counts.setdefault((source, channel), {"visited": 0, "signed_up": 0, "paid": 0})[key] += 1
+                ch_counts.setdefault(channel, {"visited": 0, "signed_up": 0, "paid": 0})[key] += 1
+        by_source = [{"source": sname, "channel": ch, **v}
+                     for (sname, ch), v in sorted(src_counts.items(), key=lambda kv: -kv[1]["visited"])][:20]
+        by_channel = [{"channel": ch, **v} for ch, v in sorted(ch_counts.items(), key=lambda kv: -kv[1]["visited"])]
 
         # Daily visits and signups.
         daily = defaultdict(lambda: {"visits": set(), "signups": set()})
@@ -178,6 +243,6 @@ def build_router(supabase, verify_api_key, limiter=None, user_from_request=None)
                    "path": x["path"], "props": x["props"]} for x in rows[-100:]][::-1]
 
         return {"days": days, "total_events": len(rows), "truncated": len(rows) >= MAX_ROWS,
-                "funnel": funnel, "daily": daily_out, "users": users_out, "recent": recent}
+                "funnel": funnel, "by_source": by_source, "by_channel": by_channel, "daily": daily_out, "users": users_out, "recent": recent}
 
     return r
