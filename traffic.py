@@ -4,7 +4,7 @@ GA4 + Google Search Console data for the admin journey dashboard.
 Wire in main.py, at the very bottom, right after the journey router line:
 
     from traffic import build_traffic_router
-    app.include_router(build_traffic_router())
+    app.include_router(build_traffic_router(limiter=limiter))
 
 requirements.txt: add one line    google-auth
 
@@ -24,7 +24,7 @@ from datetime import date, timedelta
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 
 from journey import channel_for, normalize_source
 
@@ -183,11 +183,11 @@ def _safe(fn, days: int) -> dict:
         return {"ok": False, "error": str(e)[:400]}
 
 
-def build_traffic_router():
+def build_traffic_router(limiter=None):
+    """limiter: the app's slowapi Limiter (the same one passed to the journey router), or None."""
     r = APIRouter()
 
-    @r.get("/admin/traffic")
-    def traffic(days: int = 28, refresh: int = 0, x_admin_key: str = Header(default="")):
+    def _traffic(request: Request, days: int = 28, refresh: int = 0, x_admin_key: str = Header(default="")):
         _check_admin(x_admin_key)
         days = max(7, min(days, 90))
         now = time.time()
@@ -201,4 +201,6 @@ def build_traffic_router():
                 _cache[days] = (now, out)
         return out
 
+    handler = limiter.limit(os.getenv("RATE_LIMIT_ADMIN_TRAFFIC", "20/minute"))(_traffic) if limiter is not None else _traffic
+    r.add_api_route("/admin/traffic", handler, methods=["GET"])
     return r
