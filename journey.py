@@ -8,14 +8,18 @@ Wire in main.py (after `supabase` and `verify_api_key` exist):
 Env var needed on Render: ADMIN_KEY (long random string, never put it in the frontend bundle).
 """
 import hmac
+import json
+import logging
 import os
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
+
+logger = logging.getLogger("tikprofitpro.journey")
 
 # (label, event name). Order = funnel order.
 STEPS = [
@@ -31,6 +35,12 @@ STEPS = [
 EXTRA_EVENTS = {"login", "profit_calc", "checkout_failed"}
 ALLOWED = {e for _, e in STEPS} | EXTRA_EVENTS
 MAX_ROWS = 20000
+# Written only by the server (webhook / checkout routes via log_event). A client sending them is refused,
+# so nobody can fake payments or checkouts in the funnel.
+SERVER_ONLY_EVENTS = {"payment_success", "payment_test"}
+SERVER_ONLY_PREFIXES = ("checkout_",)
+MAX_PROPS_BYTES = 2048
+TRACK_LIMIT = os.getenv("RATE_LIMIT_TRACK", "120/minute")
 
 
 # ── traffic source naming ────────────────────────────────────────────────────
@@ -107,10 +117,15 @@ def channel_for(source: str, med=None) -> str:
     return "Referral"
 
 
+def is_server_only(event: str) -> bool:
+    e = (event or "").strip().lower()
+    return e in SERVER_ONLY_EVENTS or e.startswith(SERVER_ONLY_PREFIXES)
+
+
 class TrackIn(BaseModel):
     anon_id: str
     event: str
-    user_email: Optional[str] = None
+    user_email: Optional[str] = None     # ignored: the email comes only from the verified bearer token
     path: Optional[str] = None
     props: dict = {}
 
@@ -123,7 +138,7 @@ def log_event(supabase, event, user_email=None, anon_id="server", path=None, pro
             "path": path, "props": props or {},
         }).execute()
     except Exception as e:
-        print(f"log_event failed: {e}")
+        logger.warning("log_event failed: %s", type(e).__name__)
 
 
 def _fetch_rows(supabase, since_iso):
@@ -143,16 +158,29 @@ def _fetch_rows(supabase, since_iso):
     return rows
 
 
-def build_router(supabase, verify_api_key):
+def build_router(supabase, verify_api_key, limiter=None, user_from_request=None):
+    """limiter: the app's slowapi Limiter (keyed by user id, else IP). user_from_request: returns the
+    verified user (with .email) for the request's bearer token, or None."""
     r = APIRouter()
 
-    @r.post("/track")
-    def track(body: TrackIn, _=Depends(verify_api_key)):
+    def _track(request: Request, body: TrackIn, _=Depends(verify_api_key)):
+        if is_server_only(body.event):
+            raise HTTPException(status_code=400, detail="This event can only be recorded by the server")
         if body.event not in ALLOWED or not body.anon_id:
             return {"ok": False}
-        log_event(supabase, body.event, (body.user_email or "").lower() or None,
-                  body.anon_id[:64], (body.path or "")[:200], body.props)
+        try:
+            size = len(json.dumps(body.props or {}, default=str).encode())
+        except (TypeError, ValueError):
+            size = MAX_PROPS_BYTES + 1
+        if size > MAX_PROPS_BYTES:
+            raise HTTPException(status_code=413, detail=f"props must be at most {MAX_PROPS_BYTES} bytes")
+        user = user_from_request(request) if user_from_request else None
+        email = (getattr(user, "email", None) or "").lower() or None     # never the request body
+        log_event(supabase, body.event, email, body.anon_id[:64], (body.path or "")[:200], body.props)
         return {"ok": True}
+
+    track = limiter.limit(TRACK_LIMIT)(_track) if limiter is not None else _track
+    r.add_api_route("/track", track, methods=["POST"])
 
     @r.get("/admin/journey")
     def journey(days: int = 30, x_admin_key: str = Header(default="")):
