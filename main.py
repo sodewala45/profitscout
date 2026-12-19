@@ -3387,3 +3387,6 @@ app.include_router(build_router(supabase, verify_api_key, limiter=limiter,
 # Public blog (GET /blog/posts, /blog/posts/{slug}) and GET /sitemap.xml for the main site.
 from blog import build_blog_router  # noqa: E402
 app.include_router(build_blog_router(supabase, limiter=limiter, key_func=ip_key))
+
+from traffic import build_traffic_router
+app.include_router(build_traffic_router(limiter=limiter))
