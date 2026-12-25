@@ -74,3 +74,5 @@ limits==5.8.0
 Deprecated==3.0.1
 wrapt==2.5.2
 google-auth
+beautifulsoup4==4.15.0
+markdownify==0.14.1
