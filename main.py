@@ -3390,3 +3390,7 @@ app.include_router(build_blog_router(supabase, limiter=limiter, key_func=ip_key)
 
 from traffic import build_traffic_router
 app.include_router(build_traffic_router(limiter=limiter))
+
+# RomeoSEO "own code" webhook: POST /webhooks/romeoseo saves each article as a blog_posts DRAFT.
+from romeo_webhook import build_romeo_router  # noqa: E402
+app.include_router(build_romeo_router(supabase, limiter=limiter, key_func=ip_key))
